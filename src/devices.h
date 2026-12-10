@@ -2,7 +2,7 @@
 #include <windows.h>
 
 // Every kind of device the strip knows about. Adding one means adding a row to
-// kDevices; layout, spacers and tooltip already work with any number of rows.
+// kDevices; layout and tooltip already work with any number of rows.
 enum DeviceKind : BYTE { kMouse, kHeadset, kDeviceKinds };
 
 struct DeviceInfo {

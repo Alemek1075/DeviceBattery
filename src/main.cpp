@@ -1,12 +1,9 @@
-// Shows device battery levels in the Windows 11 tray, between the chevron and the language.
+// Shows device battery levels on the Windows 11 taskbar, left of the tray chevron.
 //
-// A tray icon is always a 16 px square, too narrow for an icon plus a number. So the program
-// adds a few blank tray icons purely to reserve room, and lays a child window of the taskbar
-// over them. Being a child, it hides, moves and stacks together with the taskbar.
+// The strip is a child window of the taskbar, so it hides, moves and stacks together with it.
 #include "devices.h"
 #include "draw.h"
 #include <dbt.h>
-#include <shellapi.h>
 #include <math.h>
 #include <psapi.h>
 #include <string.h>
@@ -17,9 +14,7 @@ namespace {
 constexpr wchar_t kName[] = L"DeviceBattery";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kOwnKey[] = L"Software\\DeviceBattery";
-constexpr wchar_t kTrayKey[] = L"Control Panel\\NotifyIconSettings";
-constexpr int kMaxSlots = 8;
-constexpr int kSidePadding = 6;                       // DIPs kept free on both sides of the strip
+constexpr int kPadding = 10;   // DIPs on both sides of the strip
 constexpr DWORD kTipDelay = 800, kTipFade = 170, kTipLife = 5000;
 constexpr UINT kSettleSteps[] = {60, 250, 800, 2000};   // re-measure while the taskbar animates
 constexpr UINT kWatchdog = 60 * 1000;
@@ -29,15 +24,12 @@ enum TipState { kTipNone, kTipWaiting, kTipIn, kTipShown, kTipOut };
 
 HINSTANCE g_inst;
 HWND g_main, g_strip, g_tip, g_taskbar;
-HICON g_blank;
 HWINEVENTHOOK g_hook;
 UINT g_taskbarCreated;
 wchar_t g_path[MAX_PATH];
 ULONGLONG g_started;
 
 Reading g_readings[kDeviceKinds];
-int g_slots;                 // blank tray icons currently added
-int g_slotWidth;             // measured, in pixels
 int g_settleStep;
 RECT g_place;                // where the strip sits, in taskbar coordinates
 bool g_hover, g_light;
@@ -57,29 +49,6 @@ void setAutostart() {
     DWORD size = sizeof have;
     if (!RegGetValueW(HKEY_CURRENT_USER, kRunKey, kName, RRF_RT_REG_SZ, nullptr, have, &size) && !wcscmp(want, have)) return;
     RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kName, REG_SZ, want, (DWORD)((wcslen(want) + 1) * sizeof(wchar_t)));
-}
-
-// Windows tucks every new tray icon into the overflow menu. Pin ours next to the chevron, once:
-// if the user later unpins them, that choice stays.
-void pinSlots() {
-    HKEY root;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kTrayKey, 0, KEY_READ, &root)) return;
-    const wchar_t* file = wcsrchr(g_path, L'\\');
-    wchar_t id[64];
-    for (DWORD i = 0, n = ARRAYSIZE(id); !RegEnumKeyExW(root, i, id, &n, nullptr, nullptr, nullptr, nullptr); i++, n = ARRAYSIZE(id)) {
-        wchar_t path[MAX_PATH * 2];
-        DWORD size = sizeof path, done, one = 1;
-        if (RegGetValueW(root, id, L"ExecutablePath", RRF_RT_REG_SZ, nullptr, path, &size)) continue;
-        // Paths under known folders are stored as "{guid}\rest"; matching the file name is enough there.
-        const wchar_t* tail = wcsrchr(path, L'\\');
-        bool ours = path[0] == L'{' ? tail && file && !_wcsicmp(tail, file) : !_wcsicmp(path, g_path);
-        if (!ours) continue;
-        size = sizeof done;
-        if (!RegGetValueW(HKEY_CURRENT_USER, kOwnKey, id, RRF_RT_REG_DWORD, nullptr, &done, &size)) continue;
-        if (!RegSetKeyValueW(root, id, L"IsPromoted", REG_DWORD, &one, sizeof one))
-            RegSetKeyValueW(HKEY_CURRENT_USER, kOwnKey, id, REG_DWORD, &one, sizeof one);
-    }
-    RegCloseKey(root);
 }
 
 void uninstall() {
@@ -248,91 +217,23 @@ void hideStrip() {
     if (IsWindow(g_strip)) ShowWindow(g_strip, SW_HIDE);
 }
 
-// ---- blank tray icons -----------------------------------------------------------------------
-
-NOTIFYICONDATAW slotData(int i) {
-    NOTIFYICONDATAW d{sizeof d};
-    d.hWnd = g_main;
-    d.uID = i + 1;
-    return d;
-}
-
-void dropSlots(int keep) {
-    while (g_slots > keep) {
-        auto d = slotData(--g_slots);
-        Shell_NotifyIconW(NIM_DELETE, &d);
-    }
-}
-
-// Returns false while the taskbar is not accepting icons yet.
-bool wantSlots(int want) {
-    dropSlots(want);
-    while (g_slots < want) {
-        auto d = slotData(g_slots);
-        d.uFlags = NIF_ICON | NIF_TIP;
-        d.hIcon = g_blank;
-        tipText(d.szTip);
-        if (!Shell_NotifyIconW(NIM_ADD, &d)) return false;
-        g_slots++;
-    }
-    return true;
-}
-
-void retipSlots() {
-    for (int i = 0; i < g_slots; i++) {
-        auto d = slotData(i);
-        d.uFlags = NIF_TIP;
-        tipText(d.szTip);
-        Shell_NotifyIconW(NIM_MODIFY, &d);
-    }
-}
-
-int slotsNeeded() {
+// The area that ends where the tray begins, which is the chevron's left edge.
+bool measure(RECT& area) {
     StripItem items[kDeviceKinds];
     int n = visibleItems(items);
-    if (!n) return 0;
-    int slot = g_slotWidth ? g_slotWidth : lroundf(32 * g_scale);
-    int need = (stripWidth(items, n, g_scale) + 2 * lroundf(kSidePadding * g_scale) + slot - 1) / slot;
-    return need < 1 ? 1 : need > kMaxSlots ? kMaxSlots : need;
-}
-
-// The area the blank icons occupy; false while they are hidden in the overflow menu.
-bool measureSlots(RECT& area) {
-    if (!g_slots) return false;
-    int sum = 0;
-    RECT bar, all{};
-    if (!GetWindowRect(g_taskbar, &bar)) return false;
-    for (int i = 0; i < g_slots; i++) {
-        NOTIFYICONIDENTIFIER id{sizeof id};
-        id.hWnd = g_main;
-        id.uID = i + 1;
-        RECT r;
-        if (FAILED(Shell_NotifyIconGetRect(&id, &r)) || r.right <= r.left) return false;
-        int cy = (r.top + r.bottom) / 2;
-        if (cy < bar.top || cy >= bar.bottom) return false;
-        if (!i) g_slotWidth = r.right - r.left;
-        sum += r.right - r.left;
-        UnionRect(&all, &all, &r);
-    }
-    int spread = all.right - all.left - sum;
-    if (spread < -2 || spread > 2) return false;
-    area = {all.left - bar.left, 0, all.right - bar.left, bar.bottom - bar.top};
-    return true;
+    RECT bar, tray;
+    HWND w = FindWindowExW(g_taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+    if (!n || !w || !GetWindowRect(g_taskbar, &bar) || !GetWindowRect(w, &tray)) return false;
+    int right = tray.left - bar.left, width = stripWidth(items, n, g_scale) + 2 * lroundf(kPadding * g_scale);
+    area = {right - width, 0, right, bar.bottom - bar.top};
+    return area.left >= 0;
 }
 
 void placeStrip() {
     RECT r;
-    if (!IsWindow(g_taskbar) || !measureSlots(r)) {
+    if (!IsWindow(g_taskbar) || !measure(r)) {
         hideStrip();
         return;
-    }
-    int need = slotsNeeded();
-    if (need != g_slots) {
-        wantSlots(need);
-        if (!measureSlots(r)) {
-            hideStrip();
-            return;
-        }
     }
     if (!IsWindow(g_strip)) {
         g_strip = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY, kName, nullptr,
@@ -376,14 +277,12 @@ bool attachTaskbar() {
     return true;
 }
 
-// Brings the tray in line with the current readings, theme and scale.
+// Brings the strip in line with the current readings, theme and scale.
 void updateAll() {
-    if (!attachTaskbar() || !wantSlots(slotsNeeded())) {
-        g_settleStep = 0;
+    if (!attachTaskbar()) {
         SetTimer(g_main, kTimerSettle, 1000, nullptr);   // explorer is still starting
         return;
     }
-    retipSlots();
     renderStrip();
     settle();
 }
@@ -395,8 +294,7 @@ void onTaskbarRestarted() {
     g_strip = nullptr;
     g_hover = false;
     if (g_tipState != kTipNone) closeTip();
-    dropSlots(0);
-    g_slotWidth = 0;
+    g_taskbar = nullptr;
     SetRectEmpty(&g_place);
     updateAll();
 }
@@ -449,15 +347,14 @@ LRESULT mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         switch (wp) {
         case kTimerSettle:
             KillTimer(w, kTimerSettle);
-            if (g_slots != slotsNeeded()) {
+            if (!IsWindow(g_taskbar)) {
                 updateAll();
                 return 0;
             }
-            pinSlots();
             placeStrip();
             if (++g_settleStep < (int)ARRAYSIZE(kSettleSteps)) SetTimer(w, kTimerSettle, kSettleSteps[g_settleStep], nullptr);
             return 0;
-        case kTimerWatchdog:   // an icon dragged within the tray moves nothing else, so check now and then
+        case kTimerWatchdog:
             if (!IsWindow(g_taskbar)) onTaskbarRestarted();
             else placeStrip();
             return 0;
@@ -487,11 +384,7 @@ LRESULT mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED: updateAll(); return 0;
     case WM_CLOSE: DestroyWindow(w); return 0;
-    case WM_ENDSESSION:
-        if (wp) dropSlots(0);
-        return 0;
     case WM_DESTROY:
-        dropSlots(0);
         if (IsWindow(g_strip)) DestroyWindow(g_strip);
         PostQuitMessage(0);
         return 0;
@@ -504,12 +397,6 @@ LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (w == g_main) return mainProc(w, m, wp, lp);
     if (w == g_strip) return stripProc(w, m, wp, lp);
     return DefWindowProcW(w, m, wp, lp);
-}
-
-HICON blankIcon() {
-    BYTE mask[32], color[32]{};
-    memset(mask, 0xFF, sizeof mask);
-    return CreateIcon(g_inst, 16, 16, 1, 1, mask, color);
 }
 
 // Should anything ever go wrong, come straight back (unless it goes wrong at once).
@@ -552,7 +439,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR args, int) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kName;
     RegisterClassW(&wc);
-    g_blank = blankIcon();
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     // A hidden top-level window, not a message-only one: those miss broadcasts.
     g_main = CreateWindowExW(WS_EX_TOOLWINDOW, kName, kName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
